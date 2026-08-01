@@ -1,0 +1,213 @@
+# VigilAI Full Stack — services AI + persistance + healthchecks + logging
+# Usage:
+#   docker compose -f docker-compose/vigilai-stack.yml --env-file config/light/.env up -d
+#
+# Pour SIEM (Wazuh) : combiner avec docker-compose/phase1-siem-core.yml
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vigilai-ollama
+    restart: unless-stopped
+    ports: ["11434:11434"]
+    volumes: [vigilai-ollama:/root/.ollama]
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    logging: &default-logging
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: vigilai-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vigilai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vigilai_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-vigilai}
+    ports: ["5432:5432"]
+    volumes: [vigilai-pg:/var/lib/postgresql/data]
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-vigilai}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    container_name: vigilai-redis
+    restart: unless-stopped
+    ports: ["6379:6379"]
+    volumes: [vigilai-redis:/data]
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: vigilai-chroma
+    restart: unless-stopped
+    ports: ["8200:8000"]
+    volumes: [vigilai-chroma:/chroma/chroma]
+    networks: [vigilai-net]
+    logging: *default-logging
+
+  ml-inference:
+    build: { context: ../ml_training, dockerfile: Dockerfile }
+    container_name: vigilai-ml
+    restart: unless-stopped
+    ports: ["8500:8000"]
+    volumes:
+      - ../models:/app/models:ro
+      - ../ml_training/xai:/app/xai:ro
+      - vigilai-mlruns:/app/mlruns
+    environment:
+      MODEL_PATH: /app/models
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-file:/app/mlruns}
+    depends_on: []
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+
+  alert-triage:
+    build: { context: ../services/alert-triage, dockerfile: Dockerfile }
+    container_name: vigilai-triage
+    restart: unless-stopped
+    ports: ["8100:8000"]
+    environment:
+      TRIAGE_OLLAMA_HOST: http://ollama:11434
+      TRIAGE_PRIMARY_MODEL: ${TRIAGE_PRIMARY_MODEL:-llama3.2:3b}
+      TRIAGE_ML_API_URL: http://ml-inference:8000
+      TRIAGE_RAG_SERVICE_URL: http://rag-service:8000
+    depends_on:
+      ollama: { condition: service_healthy }
+      ml-inference: { condition: service_healthy }
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging: *default-logging
+
+  rag-service:
+    build: { context: ../services/rag-service, dockerfile: Dockerfile }
+    container_name: vigilai-rag
+    restart: unless-stopped
+    ports: ["8300:8000"]
+    environment:
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: 8000
+    volumes:
+      - ../services/rag-service/runbooks:/app/runbooks:ro
+      - ../services/rag-service/knowledge:/app/knowledge:ro
+    depends_on: [chromadb]
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging: *default-logging
+
+  feedback-service:
+    build: { context: ../services/feedback-service, dockerfile: Dockerfile }
+    container_name: vigilai-feedback
+    restart: unless-stopped
+    ports: ["8400:8000"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vigilai}:${POSTGRES_PASSWORD:-vigilai_change_me}@postgres:5432/${POSTGRES_DB:-vigilai}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging: *default-logging
+
+  correlation-engine:
+    build: { context: ../services/correlation-engine, dockerfile: Dockerfile }
+    container_name: vigilai-correlation
+    restart: unless-stopped
+    ports: ["8600:8000"]
+    networks: [vigilai-net]
+    logging: *default-logging
+
+  response-orchestrator:
+    build: { context: ../services/response-orchestrator, dockerfile: Dockerfile }
+    container_name: vigilai-orchestrator
+    restart: unless-stopped
+    ports: ["8800:8000"]
+    networks: [vigilai-net]
+    logging: *default-logging
+
+  loki:
+    image: grafana/loki:2.9.4
+    container_name: vigilai-loki
+    restart: unless-stopped
+    ports: ["3100:3100"]
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ../config/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - vigilai-loki:/loki
+    networks: [vigilai-net]
+    logging: *default-logging
+
+  promtail:
+    image: grafana/promtail:2.9.4
+    container_name: vigilai-promtail
+    restart: unless-stopped
+    volumes:
+      - ../config/promtail/promtail-config.yaml:/etc/promtail/config.yml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: -config.file=/etc/promtail/config.yml
+    depends_on: [loki]
+    networks: [vigilai-net]
+    logging: *default-logging
+
+  streamlit:
+    image: python:3.11-slim
+    container_name: vigilai-streamlit
+    restart: unless-stopped
+    working_dir: /app
+    command: >
+      bash -c "pip install --no-cache-dir streamlit plotly pandas requests &&
+               streamlit run dashboard/streamlit/app.py --server.port=8501 --server.address=0.0.0.0"
+    ports: ["8501:8501"]
+    volumes: ["../:/app"]
+    depends_on: [ml-inference, alert-triage, feedback-service]
+    networks: [vigilai-net]
+    logging: *default-logging
+
+networks:
+  vigilai-net:
+    name: vigilai-net
+    driver: bridge
+
+volumes:
+  vigilai-ollama:
+  vigilai-pg:
+  vigilai-redis:
+  vigilai-chroma:
+  vigilai-mlruns:
+  vigilai-loki:

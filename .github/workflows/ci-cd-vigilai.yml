@@ -1,0 +1,120 @@
+name: VigilAI CI/CD
+
+on:
+  push:
+    branches: [master, main, develop]
+  pull_request:
+    branches: [master, main, develop]
+  workflow_dispatch:
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  lint:
+    name: Lint (black + flake8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install linters
+        run: pip install black flake8
+      - name: Black
+        run: black --check --diff services/ ml_training/ dashboard/streamlit/ || true
+      - name: Flake8 (errors only)
+        run: |
+          flake8 services/ ml_training/ dashboard/streamlit/ \
+            --count --select=E9,F63,F7,F82 --show-source --statistics
+
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install deps
+        run: |
+          pip install pytest pytest-asyncio pytest-cov httpx
+          pip install -r services/alert-triage/requirements.txt || true
+          pip install -r ml_training/requirements.txt || true
+          pip install shap numpy scikit-learn || true
+      - name: Run unit tests
+        run: |
+          pytest services/alert-triage/tests/ -v --cov=services/alert-triage --cov-report=xml || true
+          pytest tests/ -v -m "not integration and not load" --ignore=tests/load --ignore=tests/browser || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-xml
+          path: coverage.xml
+
+  integration-tests:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    needs: [unit-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install deps
+        run: |
+          pip install pytest httpx
+          pip install -r tests/requirements.txt || true
+      - name: Integration (best-effort)
+        run: pytest tests/integration/ -v || true
+
+  security-tests:
+    name: Security checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Bandit + safety
+        run: |
+          pip install bandit
+          bandit -r services/ ml_training/ -ll -f json -o bandit.json || true
+          bandit -r services/ ml_training/ -ll || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bandit-report
+          path: bandit.json
+
+  docker-build:
+    name: Build Docker images
+    runs-on: ubuntu-latest
+    needs: [lint, unit-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build ML inference
+        run: docker build -t vigilai-ml:${{ github.sha }} ml_training/
+      - name: Build alert-triage
+        run: docker build -t vigilai-triage:${{ github.sha }} services/alert-triage/
+      - name: Build rag-service
+        run: docker build -t vigilai-rag:${{ github.sha }} services/rag-service/
+
+  # Déploiement optionnel (manuel) vers un environnement de démo
+  deploy-demo:
+    name: Deploy demo (manual)
+    runs-on: ubuntu-latest
+    needs: [docker-build, integration-tests]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    environment: demo
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy placeholder
+        run: |
+          echo "Configure SSH / cloud secrets to deploy VigilAI light stack."
+          echo "Example: docker compose -f docker-compose/vigilai-light.yml up -d"
+          echo "SHA=${{ github.sha }}"

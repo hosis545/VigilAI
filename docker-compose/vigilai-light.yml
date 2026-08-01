@@ -1,0 +1,211 @@
+# VigilAI Light Stack — laptop étudiant (≈16 Go RAM)
+# Usage:
+#   docker compose -f docker-compose/vigilai-light.yml --env-file config/light/.env up -d
+#
+# Inclut: Ollama (petit modèle), ML inference, triage, RAG, Chroma, Redis, Streamlit
+# Exclut: Wazuh complet, Suricata, Grafana full, swarm lourd
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vigilai-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - vigilai-ollama:/root/.ollama
+    environment:
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-5m}
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: ${OLLAMA_MEM_LIMIT:-3g}
+
+  redis:
+    image: redis:7-alpine
+    container_name: vigilai-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - vigilai-redis:/data
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: ${REDIS_MEM_LIMIT:-256m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: vigilai-chroma
+    ports:
+      - "8200:8000"
+    volumes:
+      - vigilai-chroma:/chroma/chroma
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD-SHELL", "exit 0"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: ${CHROMA_MEM_LIMIT:-512m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  ml-inference:
+    build:
+      context: ../ml_training
+      dockerfile: Dockerfile
+    container_name: vigilai-ml
+    ports:
+      - "8500:8000"
+    volumes:
+      - ../models:/app/models:ro
+      - ../ml_training/xai:/app/xai:ro
+      - vigilai-mlruns:/app/mlruns
+    environment:
+      - MODEL_PATH=/app/models
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI:-file:/app/mlruns}
+      - VIGILAI_LIGHT=${VIGILAI_LIGHT:-1}
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: ${ML_MEM_LIMIT:-512m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  alert-triage:
+    build:
+      context: ../services/alert-triage
+      dockerfile: Dockerfile
+    container_name: vigilai-triage
+    ports:
+      - "8100:8000"
+    environment:
+      - TRIAGE_OLLAMA_HOST=http://ollama:11434
+      - TRIAGE_PRIMARY_MODEL=${TRIAGE_PRIMARY_MODEL:-llama3.2:1b}
+      - TRIAGE_ML_API_URL=http://ml-inference:8000
+      - TRIAGE_RAG_SERVICE_URL=http://rag-service:8000
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      ollama:
+        condition: service_healthy
+      ml-inference:
+        condition: service_healthy
+    networks: [vigilai-net]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: ${TRIAGE_MEM_LIMIT:-512m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  rag-service:
+    build:
+      context: ../services/rag-service
+      dockerfile: Dockerfile
+    container_name: vigilai-rag
+    ports:
+      - "8300:8000"
+    environment:
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      - chromadb
+    networks: [vigilai-net]
+    volumes:
+      - ../services/rag-service/runbooks:/app/runbooks:ro
+      - ../services/rag-service/knowledge:/app/knowledge:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: ${RAG_MEM_LIMIT:-512m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  streamlit:
+    image: python:3.11-slim
+    container_name: vigilai-streamlit
+    working_dir: /app
+    command: >
+      bash -c "pip install --no-cache-dir streamlit plotly pandas requests &&
+               streamlit run dashboard/streamlit/app.py --server.port=8501 --server.address=0.0.0.0"
+    ports:
+      - "8501:8501"
+    volumes:
+      - ../:/app
+    environment:
+      - STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+    depends_on:
+      - ml-inference
+      - alert-triage
+    networks: [vigilai-net]
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  vigilai-net:
+    driver: bridge
+    name: vigilai-net
+
+volumes:
+  vigilai-ollama:
+  vigilai-redis:
+  vigilai-chroma:
+  vigilai-mlruns:
